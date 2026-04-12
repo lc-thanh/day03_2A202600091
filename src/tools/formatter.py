@@ -39,9 +39,10 @@ Rules:
 - direction must be one of: long, short, long-short, market-neutral.
 """
 # ── Core formatter function ───────────────────────────────────────────────────
-def alpha_formatter(text: str) -> str:
+def alpha_formatter(paper_id: str, text: str) -> str:
     """Extract structured Alpha JSON from raw paper text using an LLM call.
     Args:
+        paper_id: The ArXiv paper ID used to associate the result with a paper.
         text: Raw paper content — title, authors, abstract, URL, date combined.
     Returns:
         A JSON string of the structured Alpha object on success.
@@ -104,7 +105,7 @@ ALPHA_FORMATTER_TOOL = {
     "name": "alpha_formatter",
     "description": (
         "LLM-based tool that extracts structured Alpha trading logic from raw paper text. "
-        "Input: a string containing the paper's title, authors, abstract, URL, and published date. "
+        "Inputs: paper_id (ArXiv ID) and a string containing the paper's title, authors, abstract, URL, and published date. "
         "Returns a JSON object with fields: title, author, abstract, url, published_date, "
         "and a nested logic object (category, input_variable, economic_rationale, "
         "trading_logic, direction). "
@@ -113,12 +114,16 @@ ALPHA_FORMATTER_TOOL = {
     "input_schema": {
         "type": "object",
         "properties": {
+            "paper_id": {
+                "type": "string",
+                "description": "The ArXiv ID of the paper being formatted, for example '2602.18912v1'.",
+            },
             "text": {
                 "type": "string",
                 "description": "Paper text including title, authors, abstract, URL, and published date.",
             },
         },
-        "required": ["text"],
+        "required": ["paper_id", "text"],
         "additionalProperties": False,
     },
     "function": alpha_formatter,

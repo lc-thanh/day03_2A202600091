@@ -1,6 +1,6 @@
 import re
 import time
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from src.core.llm_provider import LLMProvider
 from src.telemetry.logger import logger
 
@@ -45,13 +45,13 @@ CRITICAL — always use the exact parameter names from each tool schema:
 Only after you have received all Observations AND called alpha_formatter, write:
 Final Answer: <your complete response>
 
-Mandatory workflow (do NOT skip any step):
-1. search_arxiv(query=...) — returns at most 3 papers.
-2. get_paper_abstract(paper_id=...) — call for EACH of the (up to 3) papers found.
-3. alpha_formatter(text=...) — call for EACH paper after getting its abstract.
-4. Final Answer — only after ALL papers have been processed through steps 2 and 3.
-5. Never fabricate paper IDs or abstracts — only use IDs/data from Observations.
-6. Do NOT search again if you already have up to 3 papers — proceed to step 2 immediately.
+        Mandatory workflow (do NOT skip any step):
+        1. search_arxiv(query=...) — returns at most 3 papers.
+        2. get_paper_abstract(paper_id=...) — call for EACH of the (up to 3) papers found.
+        3. alpha_formatter(paper_id=..., text=...) — call for EACH paper after getting its abstract.
+        4. Final Answer — only after ALL papers have been processed through steps 2 and 3.
+        5. Never fabricate paper IDs or abstracts — only use IDs/data from Observations.
+        6. Do NOT search again if you already have up to 3 papers — proceed to step 2 immediately.
 """
 
     # ------------------------------------------------------------------
@@ -63,6 +63,7 @@ Mandatory workflow (do NOT skip any step):
 
         scratchpad = user_input
         steps = 0
+        workflow_state = self._init_workflow_state()
 
         while steps < self.max_steps:
             step_start = time.time()
@@ -80,18 +81,27 @@ Mandatory workflow (do NOT skip any step):
 
             # ── Final Answer ──────────────────────────────────────────
             if "Final Answer:" in response_text:
-                final = response_text.split("Final Answer:", 1)[-1].strip()
-                logger.log_event("AGENT_END", {"steps": steps + 1, "status": "success"})
-                return final
+                if self._workflow_complete(workflow_state):
+                    final = response_text.split("Final Answer:", 1)[-1].strip()
+                    logger.log_event("AGENT_END", {"steps": steps + 1, "status": "success"})
+                    return final
+
+                scratchpad += (
+                    f"\n{response_text}\nObservation: [Error] Cannot finalize yet. "
+                    "Not all retrieved papers have been processed through "
+                    "get_paper_abstract and alpha_formatter."
+                )
+                steps += 1
+                continue
 
             # ── Parse & Execute Action ────────────────────────────────
-            action_match = re.search(
-                r"Action:\s*(\w+)\(([^)]*)\)", response_text, re.DOTALL
-            )
-            if action_match:
-                tool_name = action_match.group(1).strip()
-                args_str = action_match.group(2).strip()
+            tool_name, args_str, action_error = self._parse_action(response_text)
+            if action_error:
+                scratchpad += f"\n{response_text}\nObservation: {action_error}"
+            elif tool_name is not None and args_str is not None:
                 observation = self._execute_tool(tool_name, args_str)
+                parsed_args = self._parse_args(args_str)
+                self._update_workflow_state(workflow_state, tool_name, parsed_args, observation)
 
                 logger.log_event("TOOL_CALL", {
                     "tool": tool_name,
@@ -108,9 +118,12 @@ Mandatory workflow (do NOT skip any step):
 
         logger.log_event("AGENT_END", {"steps": steps, "status": "max_steps_reached"})
 
-        if "Final Answer:" in scratchpad:
+        if "Final Answer:" in scratchpad and self._workflow_complete(workflow_state):
             return scratchpad.split("Final Answer:", 1)[-1].strip()
-        return "Agent reached maximum steps without producing a Final Answer."
+        return (
+            "Agent reached maximum steps without completing the required workflow "
+            "or producing a valid Final Answer."
+        )
 
     # ------------------------------------------------------------------
     # Tool Execution
@@ -147,6 +160,114 @@ Mandatory workflow (do NOT skip any step):
                 formatted_args = ""
             rules.append(f"- {tool['name']}({formatted_args})")
         return "\n".join(rules)
+
+    def _init_workflow_state(self) -> Dict[str, Any]:
+        return {
+            "search_completed": False,
+            "expected_paper_ids": [],
+            "abstracted_paper_ids": set(),
+            "formatted_paper_ids": set(),
+        }
+
+    def _workflow_complete(self, workflow_state: Dict[str, Any]) -> bool:
+        if not workflow_state["search_completed"]:
+            return False
+
+        expected_ids = set(workflow_state["expected_paper_ids"])
+        if not expected_ids:
+            return True
+
+        abstracted_ids = workflow_state["abstracted_paper_ids"]
+        formatted_ids = workflow_state["formatted_paper_ids"]
+        return expected_ids.issubset(abstracted_ids) and expected_ids.issubset(formatted_ids)
+
+    def _extract_paper_ids_from_search_observation(self, observation: str) -> List[str]:
+        return re.findall(r"^\s*ID:\s*([^\s]+)", observation, re.MULTILINE)
+
+    def _is_error_observation(self, observation: str) -> bool:
+        normalized = observation.strip().upper()
+        return normalized.startswith("[ERROR]") or normalized.startswith("[VALIDATION ERROR]")
+
+    def _update_workflow_state(
+        self,
+        workflow_state: Dict[str, Any],
+        tool_name: str,
+        kwargs: Dict[str, Any],
+        observation: str,
+    ) -> None:
+        if self._is_error_observation(observation):
+            return
+
+        if tool_name == "search_arxiv":
+            workflow_state["search_completed"] = True
+            workflow_state["expected_paper_ids"] = self._extract_paper_ids_from_search_observation(observation)
+            workflow_state["abstracted_paper_ids"] = set()
+            workflow_state["formatted_paper_ids"] = set()
+            return
+
+        if tool_name == "get_paper_abstract":
+            paper_id = kwargs.get("paper_id")
+            if paper_id:
+                workflow_state["abstracted_paper_ids"].add(str(paper_id))
+            return
+
+        if tool_name == "alpha_formatter":
+            paper_id = kwargs.get("paper_id")
+            if paper_id:
+                workflow_state["formatted_paper_ids"].add(str(paper_id))
+
+    def _parse_action(self, response_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        action_index = response_text.find("Action:")
+        if action_index == -1:
+            return None, None, None
+
+        action_body = response_text[action_index + len("Action:"):].lstrip()
+        tool_match = re.match(r"(\w+)\s*\(", action_body)
+        if not tool_match:
+            return None, None, (
+                "[Error] Could not parse tool arguments; input may contain unmatched "
+                "quotes or parentheses."
+            )
+
+        tool_name = tool_match.group(1)
+        open_paren_index = tool_match.end() - 1
+        depth = 0
+        quote_char = None
+        escape_next = False
+
+        for idx in range(open_paren_index, len(action_body)):
+            char = action_body[idx]
+
+            if escape_next:
+                escape_next = False
+                continue
+
+            if quote_char is not None:
+                if char == "\\":
+                    escape_next = True
+                elif char == quote_char:
+                    quote_char = None
+                continue
+
+            if char in ('"', "'"):
+                quote_char = char
+                continue
+
+            if char == "(":
+                depth += 1
+                continue
+
+            if char == ")":
+                depth -= 1
+                if depth == 0:
+                    args_str = action_body[open_paren_index + 1:idx].strip()
+                    return tool_name, args_str, None
+                continue
+
+        return None, None, (
+            "[Error] Could not parse tool arguments; input may contain unmatched "
+            "quotes or parentheses."
+        )
 
     def _validate_tool_args(self, tool: Dict[str, Any], kwargs: Dict[str, Any], raw_args: str) -> Optional[str]:
         schema = tool.get("input_schema") or {}
