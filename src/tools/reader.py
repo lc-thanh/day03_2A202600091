@@ -105,10 +105,19 @@ EXTRACT_ABSTRACT_TOOL = {
     "name": "extract_abstract",
     "description": (
         "Extract and clean the abstract section from raw paper text. "
-        "Parameter: text (string) — raw paper content. "
-        "Call format: extract_abstract(text=\"raw paper content here\"). "
         "Returns the cleaned abstract string, or None if not found."
     ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "Raw paper content.",
+            },
+        },
+        "required": ["text"],
+        "additionalProperties": False,
+    },
     "function": extract_abstract,
 }
 
@@ -116,9 +125,18 @@ EXTRACT_METADATA_TOOL = {
     "name": "extract_metadata",
     "description": (
         "Extract structured metadata (title, abstract, word count) from raw paper text. "
-        "Parameter: text (string) — raw paper content. "
-        "Call format: extract_metadata(text=\"raw paper content here\"). "
         "Returns a dict with keys: abstract, cleaned_text, length, word_count, title."
     ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "Raw paper content.",
+            },
+        },
+        "required": ["text"],
+        "additionalProperties": False,
+    },
     "function": extract_metadata,
 }

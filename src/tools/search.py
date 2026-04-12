@@ -245,11 +245,20 @@ SEARCH_ARXIV_TOOL = {
     "name": "search_arxiv",
     "description": (
         "Search for scientific papers on ArXiv by keyword. "
-        "Parameter: query (string) — the search keywords (e.g., 'momentum stock market'). "
-        "Call format: search_arxiv(query=\"your search terms\"). "
         "Returns at most 3 papers with title, ID, authors, published date, and summary. "
         "You must process ALL papers returned (up to 3) through the full workflow."
     ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "The search keywords, for example 'momentum stock market'.",
+            },
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
     "function": search_arxiv,
 }
 
@@ -257,9 +266,18 @@ GET_PAPER_ABSTRACT_TOOL = {
     "name": "get_paper_abstract",
     "description": (
         "Fetch the full abstract of a specific ArXiv paper by its ArXiv ID. "
-        "Parameter: paper_id (string) — the ArXiv ID (e.g., '2401.12345'). "
-        "Call format: get_paper_abstract(paper_id=\"2401.12345\"). "
         "Returns the paper's title, authors, published date, and full abstract text."
     ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "paper_id": {
+                "type": "string",
+                "description": "The ArXiv ID, for example '2401.12345'.",
+            },
+        },
+        "required": ["paper_id"],
+        "additionalProperties": False,
+    },
     "function": get_paper_abstract,
 }

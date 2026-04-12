@@ -110,5 +110,16 @@ ALPHA_FORMATTER_TOOL = {
         "trading_logic, direction). "
         "Returns a [VALIDATION ERROR] string if required fields are missing — retry with more complete input."
     ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "Paper text including title, authors, abstract, URL, and published date.",
+            },
+        },
+        "required": ["text"],
+        "additionalProperties": False,
+    },
     "function": alpha_formatter,
 }

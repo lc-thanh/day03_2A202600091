@@ -9,12 +9,13 @@ class ReActAgent:
     """
     ReAct-style Agent following the Thought → Action → Observation loop.
     Supports: search_arxiv, get_paper_abstract, alpha_formatter,
-              performance_monitor (BONUS), guardrail_validator.
+              guardrail_validator.
     """
 
     def __init__(self, llm: LLMProvider, tools: List[Dict[str, Any]], max_steps: int = 10):
         self.llm = llm
         self.tools = tools
+        self.tool_map = {tool["name"]: tool for tool in tools}
         self.max_steps = max_steps
         self.history = []
 
@@ -23,9 +24,8 @@ class ReActAgent:
     # ------------------------------------------------------------------
 
     def get_system_prompt(self) -> str:
-        tool_descriptions = "\n".join(
-            [f"  - {t['name']}: {t['description']}" for t in self.tools]
-        )
+        tool_descriptions = self._build_tool_descriptions()
+        tool_call_rules = self._build_tool_call_rules()
         return f"""You are an expert quantitative finance research assistant.
 You follow the ReAct reasoning framework strictly.
 
@@ -39,10 +39,8 @@ Action: <tool_name>(param_name="value")
 STOP after writing Action. Do NOT write Observation yourself — the system fills it in.
 Do NOT write Final Answer in the same turn as an Action.
 
-CRITICAL — always use the exact parameter names:
-- search_arxiv(query="your keywords")
-- get_paper_abstract(paper_id="2401.12345")
-- alpha_formatter(text="full paper text here")
+CRITICAL — always use the exact parameter names from each tool schema:
+{tool_call_rules}
 
 Only after you have received all Observations AND called alpha_formatter, write:
 Final Answer: <your complete response>
@@ -79,12 +77,6 @@ Mandatory workflow (do NOT skip any step):
                 "tokens": result.get("usage", {}),
                 "preview": response_text[:300],
             })
-
-            self._call_performance_monitor(
-                step=steps + 1,
-                latency_ms=step_latency_ms,
-                usage=result.get("usage", {}),
-            )
 
             # ── Final Answer ──────────────────────────────────────────
             if "Final Answer:" in response_text:
@@ -124,40 +116,95 @@ Mandatory workflow (do NOT skip any step):
     # Tool Execution
     # ------------------------------------------------------------------
 
-    def _execute_tool(self, tool_name: str, args_str: str) -> str:
-        import inspect
-
+    def _build_tool_descriptions(self) -> str:
+        lines = []
         for tool in self.tools:
-            if tool["name"] == tool_name:
-                fn = tool.get("function")
-                if not callable(fn):
-                    return f"[Error] Tool '{tool_name}' has no callable function defined."
-                try:
-                    kwargs = self._parse_args(args_str, fn)
-                    return str(fn(**kwargs))
-                except TypeError:
-                    # Wrong param names — remap values to positional params in order
-                    try:
-                        params = list(inspect.signature(fn).parameters.keys())
-                        values = list(self._parse_args(args_str, fn).values())
-                        remapped = {params[i]: values[i] for i in range(min(len(params), len(values)))}
-                        return str(fn(**remapped))
-                    except Exception as exc2:
-                        return f"[Error] {tool_name} raised: {exc2}"
-                except Exception as exc:
-                    return f"[Error] {tool_name} raised: {exc}"
+            lines.append(f"  - {tool['name']}: {tool['description']}")
+            schema = tool.get("input_schema", {})
+            properties = schema.get("properties", {})
+            required = set(schema.get("required", []))
+            if not properties:
+                continue
+            for name, meta in properties.items():
+                required_marker = "required" if name in required else "optional"
+                param_type = meta.get("type", "any")
+                description = meta.get("description", "")
+                lines.append(
+                    f"    parameter {name} ({param_type}, {required_marker}): {description}"
+                )
+        return "\n".join(lines)
 
-        available = [t["name"] for t in self.tools]
-        return f"[Error] Tool '{tool_name}' not found. Available tools: {available}"
+    def _build_tool_call_rules(self) -> str:
+        rules = []
+        for tool in self.tools:
+            schema = tool.get("input_schema", {})
+            properties = schema.get("properties", {})
+            if properties:
+                formatted_args = ", ".join(
+                    [f'{name}="..."' for name in properties.keys()]
+                )
+            else:
+                formatted_args = ""
+            rules.append(f"- {tool['name']}({formatted_args})")
+        return "\n".join(rules)
+
+    def _validate_tool_args(self, tool: Dict[str, Any], kwargs: Dict[str, Any], raw_args: str) -> Optional[str]:
+        schema = tool.get("input_schema") or {}
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+
+        if raw_args.strip() and not kwargs:
+            expected = ", ".join(properties.keys()) or "no parameters"
+            return (
+                f"[Error] Tool '{tool['name']}' requires named arguments. "
+                f"Allowed: {expected}."
+            )
+
+        unexpected = [key for key in kwargs if key not in properties]
+        if unexpected:
+            allowed = ", ".join(properties.keys()) or "no parameters"
+            unexpected_str = ", ".join(unexpected)
+            return (
+                f"[Error] Tool '{tool['name']}' does not accept parameter(s): {unexpected_str}. "
+                f"Allowed: {allowed}."
+            )
+
+        missing = [key for key in required if key not in kwargs]
+        if missing:
+            missing_str = ", ".join(missing)
+            received = ", ".join(kwargs.keys()) or "none"
+            return (
+                f"[Error] Tool '{tool['name']}' expects required parameter(s): {missing_str}. "
+                f"Received: {received}."
+            )
+
+        return None
+
+    def _execute_tool(self, tool_name: str, args_str: str) -> str:
+        tool = self.tool_map.get(tool_name)
+        if tool is None:
+            available = list(self.tool_map.keys())
+            return f"[Error] Tool '{tool_name}' not found. Available tools: {available}"
+
+        fn = tool.get("function")
+        if not callable(fn):
+            return f"[Error] Tool '{tool_name}' has no callable function defined."
+
+        try:
+            kwargs = self._parse_args(args_str)
+            validation_error = self._validate_tool_args(tool, kwargs, args_str)
+            if validation_error:
+                return validation_error
+            return str(fn(**kwargs))
+        except Exception as exc:
+            return f"[Error] {tool_name} raised: {exc}"
 
     # ------------------------------------------------------------------
     # Argument Parser
-    # Handles: key="val", key=123, key=word, and bare positional strings
+    # Handles: key="val", key=123, key=word
     # ------------------------------------------------------------------
 
-    def _parse_args(self, args_str: str, fn: Any = None) -> Dict[str, Any]:
-        import inspect
-
+    def _parse_args(self, args_str: str) -> Dict[str, Any]:
         if not args_str.strip():
             return {}
 
@@ -168,17 +215,6 @@ Mandatory workflow (do NOT skip any step):
             key = match.group(1)
             raw = match.group(2)
             kwargs[key] = self._coerce(raw)
-
-        # If no kwargs matched, treat the whole string as a positional arg
-        # and map it to the first parameter of the function
-        if not kwargs and args_str.strip():
-            raw = args_str.strip().strip('"\'')
-            if fn is not None:
-                try:
-                    first_param = next(iter(inspect.signature(fn).parameters))
-                    kwargs[first_param] = raw
-                except (StopIteration, ValueError):
-                    pass
 
         return kwargs
 
@@ -195,18 +231,3 @@ Mandatory workflow (do NOT skip any step):
             return float(raw)
         except ValueError:
             return raw
-
-    # ------------------------------------------------------------------
-    # Performance Monitor (BONUS) — called directly, not via LLM loop
-    # ------------------------------------------------------------------
-
-    def _call_performance_monitor(self, step: int, latency_ms: int, usage: Dict) -> None:
-        for tool in self.tools:
-            if tool["name"] == "performance_monitor":
-                fn = tool.get("function")
-                if callable(fn):
-                    try:
-                        fn(step=step, latency_ms=latency_ms, usage=usage)
-                    except Exception as exc:
-                        logger.error(f"performance_monitor error: {exc}", exc_info=False)
-                break
